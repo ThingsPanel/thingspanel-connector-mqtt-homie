@@ -1,0 +1,24 @@
+apiVersion: device-connector/v1alpha1
+kind: DeviceConnectorManifest
+metadata:
+  name: mqtt-homie
+  displayName: "mqtt-homie MQTT 设备接入"
+  connectorKey: mqtt-homie
+  version: "1.0.0"
+spec:
+  image: ghcr.io/thingspanel/thingspanel-connector-mqtt-homie:v1.0.0
+  httpPort: 9001
+  healthCheckPath: /health
+  mqttTopicPrefix: "plugin/mqtt-homie/"
+  deviceTypeSupport: direct
+  httpCallbacksEnabled: true
+  additionalInfo:
+    integration_kind: service_access
+  envVars:
+    LOG_LEVEL: "info"
+    SERVICE_SYNC_INTERVAL: "60s"
+  resources:
+    cpuRequest: "100m"
+    memoryRequest: "64Mi"
+    cpuLimit: "500m"
+    memoryLimit: "256Mi"
