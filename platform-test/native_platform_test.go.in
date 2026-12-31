@@ -1,0 +1,119 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	mqtt "github.com/eclipse/paho.mqtt.golang"
+	broker "github.com/mochi-mqtt/server/v2"
+	"github.com/mochi-mqtt/server/v2/hooks/auth"
+	"github.com/mochi-mqtt/server/v2/listeners"
+	sdk "github.com/thingspanel/device-connector-sdk-go"
+	"net"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestHomiePlatformWire(t *testing.T) {
+	native, dir := os.Getenv("HOMIE_REVIEW_BROKER"), os.Getenv("HOMIE_REVIEW_DIR")
+	if native == "" || dir == "" {
+		t.Fatal("isolated fixture required")
+	}
+	l, e := net.Listen("tcp", "127.0.0.1:0")
+	if e != nil {
+		t.Fatal(e)
+	}
+	address := l.Addr().String()
+	l.Close()
+	b := broker.New(nil)
+	if e = b.AddHook(new(auth.AllowHook), nil); e != nil {
+		t.Fatal(e)
+	}
+	if e = b.AddListener(listeners.NewTCP(listeners.Config{ID: "homie-source-fixture", Address: address})); e != nil {
+		t.Fatal(e)
+	}
+	if e = b.Serve(); e != nil {
+		t.Fatal(e)
+	}
+	defer b.Close()
+	uri := "tcp://" + address
+	t.Setenv("MQTT_SOURCE_BROKER", uri)
+	t.Setenv("MQTT_SOURCE_ALLOWED_PREFIXES", "homie")
+	p := mqtt.NewClient(mqtt.NewClientOptions().AddBroker(uri).SetClientID("homie-fixture"))
+	tok := p.Connect()
+	if !tok.WaitTimeout(3*time.Second) || tok.Error() != nil {
+		t.Fatal("source connect")
+	}
+	defer p.Disconnect(0)
+	publish := func(topic, body string, retain bool) {
+		tok := p.Publish(topic, 1, retain, body)
+		if !tok.WaitTimeout(3*time.Second) || tok.Error() != nil {
+			t.Fatal("publish source")
+		}
+	}
+	publish("homie/lamp/$homie", "4.0.0", true)
+	publish("homie/lamp/room/temp/$datatype", "float", true)
+	publish("homie/lamp/room/humidity/$datatype", "float", true)
+	publish("homie/lamp/room/temp", "20", true)
+	publish("homie/lamp/room/humidity", "0", true)
+	publish("homie/lamp/$state", "ready", true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h := newHandler(sdk.ConnectorInfo{MQTTBroker: native})
+	cfg := map[string]any{"topic_prefix": "homie", "sample_seconds": float64(4)}
+	discovered, e := h.ListDevices(ctx, sdk.DeviceListRequest{Voucher: marshal(cfg), Page: 1, PageSize: 10})
+	if e != nil || discovered.Total != 1 || len(discovered.List) != 1 {
+		t.Fatalf("discover %v %v", discovered, e)
+	}
+	pc := parseMap(discovered.List[0].ProtocolConfig)
+	if pc["remote_id"] != "lamp" || discovered.List[0].DeviceNumber != deviceNumber("homie/lamp") {
+		t.Fatal("identity changed")
+	}
+	cfg["remote_id"] = pc["remote_id"]
+	cfg["device_number"] = pc["device_number"]
+	if e = h.OnDeviceAdd(ctx, sdk.DeviceAddRequest{DeviceID: "homie-review-device", DeviceConfig: cfg, AccessToken: "voucher-homie-review-device"}); e != nil {
+		t.Fatal(e)
+	}
+	go h.runTelemetry(ctx)
+	phase := func(i int) {
+		if e := os.WriteFile(filepath.Join(dir, fmt.Sprintf("phase-%d", i)), []byte("ready"), 0600); e != nil {
+			t.Fatal(e)
+		}
+		deadline := time.Now().Add(45 * time.Second)
+		for {
+			if _, e := os.Stat(filepath.Join(dir, fmt.Sprintf("ack-%d", i))); e == nil {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("phase %d backend did not acknowledge", i)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	time.Sleep(3 * time.Second)
+	phase(0)
+	// Retained snapshot should not add history during a long quiet gap.
+	time.Sleep(7 * time.Second)
+	publish("homie/neighbor/room/temp", "89", false)
+	publish("external/lamp/room/temp", "88", false)
+	time.Sleep(2 * time.Second)
+	phase(1)
+	publish("homie/lamp/room/temp", "37", false)
+	time.Sleep(2 * time.Second)
+	phase(2)
+	publish("homie/lamp/$state", "lost", true)
+	time.Sleep(2 * time.Second)
+	phase(3)
+	// Recovery requires actual property values, not the prior invalidated snapshot.
+	publish("homie/lamp/$state", "ready", true)
+	publish("homie/lamp/room/temp", "42", true)
+	time.Sleep(2 * time.Second)
+	phase(4)
+	if e = h.OnDeviceDelete(ctx, sdk.DeviceDeleteRequest{DeviceID: "homie-review-device"}); e != nil {
+		t.Fatal(e)
+	}
+	publish("homie/lamp/room/temp", "43", false)
+	time.Sleep(4 * time.Second)
+	phase(5)
+}
